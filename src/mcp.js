@@ -7,6 +7,14 @@ import { WORKFORCE_UI_URI, CLOUD_WORKFORCE_UI_URI, CLOUD_WORKFORCE_UI_LEGACY_URI
 import { requirePrincipal, oauthChallenge } from "./public-auth.js";
 import { bundledProductivityStore } from "./cloud-stores.js";
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { preparePrivateReview, generatePrivatePlan } from "./trial/construction-sequence.js";
+import { optimizationSchema } from "./trial/optimization-settings.js";
+import { registerProgressTools } from "./trial/progress-mcp.js";
+import * as trialUI from "./trial/chatgpt-ui.js";
+
+const trialVersion = "0.21.0";
+const progressTools = new Set(["view_field_progress", "field_progress", "read_progress_photo", "draft_photo_observations"]);
+const trialInstructions = " 账号试用版支持现场进度、工期优化和关键线路。按 prepare_project_review 的建议复核技术前置，原样保留 project.optimization。仅在明确允许同段独立交接时把依赖 scope 设为 section，其他情况均按整项 whole。现场照片只回填观察草稿，工程量和放行由用户在界面确认。不得调用模型 API。";
 
 const PRIVATE_USAGE_INSTRUCTIONS = "每次用户开始新一轮使用本插件时，先询问：‘本次是否使用内嵌版手动输入工程量？’等待用户选择后再进入操作。选择使用则调用open_workforce_planner（page:planner），在当前聊天打开内嵌界面供手动输入；选择不使用则允许用户在聊天中提供工程量，或按其要求读取指定的已保存方案。用户已明确选择输入方式、已从内嵌界面提交工程量、或本轮已回答时，不在后续工具调用、切页、补充条件和结果回填时重复询问。新项目或新的独立使用再次询问；不把本轮选择保存为永久免询问。该询问不授权测算、保存、修改或删除。仅查看历史时只读原记录，不重新测算或新增记录；工效维护仍按用户明确请求执行。";
 const GUEST_USAGE_INSTRUCTIONS = "游客可直接在当前 AI 会话中使用随公开版本提供的默认工效测算。按工序名称调用 list_productivity 获取工效编码，调用 prepare_project_review 读取资料，由当前会话判断施工先后，再用本次指纹调用 generate_workforce_plan 展示方案。游客结果返回当前会话，插件不保存游客测算。用户要求手动输入且客户端支持界面时，可调用 open_workforce_planner。不得调用模型API。";
@@ -128,6 +136,7 @@ export function createLocalMcpServer(productivityStore) {
 
 export function createMcpServer(productivityStore, historyStore, {
   publicMode = false, cloudMode = false, guestOnly = false, localMode = false, principal = null, authConfig = null,
+  progressStore = null,
 } = {}) {
   // cloudMode is selected by the cloud entry point, never by
   // tool arguments or a browser-supplied user identifier.
@@ -135,12 +144,25 @@ export function createMcpServer(productivityStore, historyStore, {
   const anonymous = cloudMode && !principal;
   const anonymousAccessMode = localMode ? "local" : "guest";
   const anonymousTools = localMode ? LOCAL_TOOLS : GUEST_TOOLS;
-  const uiUri = localMode ? LOCAL_WORKFORCE_UI_URI : cloudMode ? CLOUD_WORKFORCE_UI_URI : WORKFORCE_UI_URI;
+  const trial = cloudMode && !localMode && !guestOnly && principal?.accountTrial === true &&
+    principal.scopes.includes("workforce:read") && !!progressStore && !!historyStore;
+  const uiUri = trial ? trialUI.WORKFORCE_UI_URI :
+    localMode ? LOCAL_WORKFORCE_UI_URI : cloudMode ? CLOUD_WORKFORCE_UI_URI : WORKFORCE_UI_URI;
+  const pages = trial ? z.enum(["planner", "progress", "ratios", "history", "library"])
+    : z.enum(["planner", "ratios", "history", "library"]);
+  const projectInput = trial ? projectSchema.extend({ optimization: optimizationSchema.optional() }) : projectSchema;
+  const reviewInput = trial ? constructionReviewSchema.extend({
+    dependencies: z.array(constructionReviewSchema.shape.dependencies.element.extend({
+      scope: z.enum(["whole", "section"]).optional(),
+    })),
+  }) : constructionReviewSchema;
+  const planFor = trial ? generatePrivatePlan : generateWorkforcePlan;
   const pendingRequests = new Map();
   const server = new McpServer({
     name: localMode ? "workforce-planner-local" : cloudMode ? "workforce-planner-public" : "saudi-workforce-planner",
     version: cloudMode ? PUBLIC_VERSION : "0.18.0",
-  }, publicMode ? {} : { instructions: localMode ? LOCAL_USAGE_INSTRUCTIONS : cloudMode ? GUEST_USAGE_INSTRUCTIONS + (guestOnly ? ""
+  }, publicMode ? {} : { instructions: trial ? PRIVATE_USAGE_INSTRUCTIONS + trialInstructions :
+    localMode ? LOCAL_USAGE_INSTRUCTIONS : cloudMode ? GUEST_USAGE_INSTRUCTIONS + (guestOnly ? ""
     : " 登录账号可使用个人工效及个人测算历史，身份与权限由服务器验证。") : PRIVATE_USAGE_INSTRUCTIONS });
 
   if (cloudMode) {
@@ -157,7 +179,7 @@ export function createMcpServer(productivityStore, historyStore, {
       } : handler);
     const register = server.registerTool.bind(server);
     server.registerTool = (name, definition, handler) => {
-      const anonymousAllowed = anonymousTools.has(name);
+      const anonymousAllowed = !trial && anonymousTools.has(name);
       if (guestOnly && !anonymousAllowed) return;
       const scopes = definition.annotations?.readOnlyHint === true
         ? ["workforce:read"] : ["workforce:read", "workforce:write"];
@@ -180,7 +202,15 @@ export function createMcpServer(productivityStore, historyStore, {
             if (anonymous) return { ...result, ...toolResult({ ...result.structuredContent, accessMode: anonymousAccessMode, account: null }) };
             const account = { id: principal.id, displayName: principal.displayName, isAdmin: principal.isAdmin,
               canEditProductivity: true, productivityScope: "personal" };
-            return { ...result, ...toolResult({ ...result.structuredContent, account }) };
+            const value = { ...result.structuredContent, account };
+            if (!trial) return { ...result, ...toolResult(value) };
+            const _meta = { ...result._meta, trialVersion, ...(cloudMetadata.ui?.resourceUri ? {
+              ui: { resourceUri: uiUri }, "openai/outputTemplate": uiUri,
+            } : {}) };
+            // Preserve the legacy output schema and keep photos out of text content.
+            if (name === "open_workforce_planner") return { ...result, ...toolResult(value), _meta };
+            if (progressTools.has(name)) return { ...result, structuredContent: { ...value, trialVersion }, _meta };
+            return { ...result, ...toolResult({ ...value, trialVersion }), _meta };
           }
           return result;
         } catch (error) {
@@ -202,18 +232,21 @@ export function createMcpServer(productivityStore, historyStore, {
     // A connected ChatGPT client can retain the preceding outputTemplate URI.
     // Register the recent public URIs as read-only aliases so that a server
     // update never turns a cached tool descriptor into a blank widget.
-    const resourceUris = cloudMode ? [...new Set([uiUri, ...CLOUD_WORKFORCE_UI_LEGACY_URIS])] : [uiUri];
-    const embeddedUi = buildWorkforceUI({ cloudMode });
+    if (trial) registerProgressTools(server, progressStore, historyStore);
+    const resourceUris = cloudMode ? [...new Set([uiUri, ...(trial ? [CLOUD_WORKFORCE_UI_URI] : []),
+      ...CLOUD_WORKFORCE_UI_LEGACY_URIS])] : [uiUri];
+    let embeddedUi;
     for (const resourceUri of resourceUris) server.registerResource(
       resourceUri === uiUri ? "workforce-planner-ui" : `workforce-planner-ui-compat-${resourceUri.split("v").at(-1)}`,
       resourceUri,
-      { title: "工程劳动力测算", description: "劳动力测算、比例设置、测算历史与工效库四个页面", mimeType: WORKFORCE_UI_MIME },
+      { title: "工程劳动力测算", description: trial ? "劳动力测算、现场进度、比例设置、测算历史与工效库" :
+        "劳动力测算、比例设置、测算历史与工效库四个页面", mimeType: WORKFORCE_UI_MIME },
       async () => ({
         contents: [{
           uri: resourceUri,
           mimeType: WORKFORCE_UI_MIME,
-          text: await embeddedUi,
-          _meta: cloudMode ? { ...uiResourceMetadata,
+          text: await (embeddedUi ??= trial ? trialUI.buildWorkforceUI() : buildWorkforceUI({ cloudMode })),
+          _meta: trial ? trialUI.uiResourceMetadata : cloudMode ? { ...uiResourceMetadata,
             "openai/widgetDescription": localMode ? "工程劳动力测算本机版：免登录维护这台电脑的工效库，并用本机工效测算。"
               : "工程劳动力测算公开版：使用共享工效免登录测算，登录后可使用个人工效与历史。历史按账号隔离。施工顺序由当前 AI 会话判断，无额外模型API。" } : uiResourceMetadata,
         }],
@@ -223,15 +256,16 @@ export function createMcpServer(productivityStore, historyStore, {
       "open_workforce_planner",
       {
         title: "打开工程劳动力测算界面",
-        description: localMode ? "打开本机劳动力测算工作台。使用 page:library 可直接在界面新增、修改和删除本机工效，无需插件登录。"
+        description: trial ? "打开账号试用版 v0.21.0。工作台支持工期优化与资源限制，选择 progress 可打开现场进度及七天计划。打开界面不保存数据。"
+          : localMode ? "打开本机劳动力测算工作台。使用 page:library 可直接在界面新增、修改和删除本机工效，无需插件登录。"
           : cloudMode
           ? "在支持内嵌界面的客户端打开劳动力测算工作台。游客可使用公开默认工效测算并设置施工比例。施工先后由当前 AI 会话判断。"
           : "每轮使用先按服务器说明询问是否使用内嵌版手动输入工程量；用户选择使用或明确要求打开内嵌界面时调用。在当前ChatGPT聊天内打开与原网站共用工效库和测算历史的四页界面。不修改数据、不调用模型API；界面点击测算后，由当前ChatGPT会话读取全项目资料、判断施工顺序，再生成方案。",
         inputSchema: {
-          page: z.enum(["planner", "ratios", "history", "library"]).optional().describe("打开的页面，默认劳动力测算"),
+          page: pages.optional().describe("打开的页面，默认劳动力测算"),
         },
         outputSchema: {
-          ui: z.object({ page: z.enum(["planner", "ratios", "history", "library"]) }),
+          ui: z.object({ page: pages }),
           bootstrap: z.object({ productivity: z.array(z.record(z.string(), z.unknown())), history: z.array(z.record(z.string(), z.unknown())) }),
           ...(cloudMode ? { account: z.object({ id: z.string(), displayName: z.string(), isAdmin: z.boolean(),
             canEditProductivity: z.boolean(), productivityScope: z.literal("personal") }).nullable(),
@@ -274,13 +308,13 @@ export function createMcpServer(productivityStore, historyStore, {
     {
       title: "读取全项目施工逻辑判断资料",
       description: "生成劳动力方案前，读取工程量、施工部位、项目说明和工效。当前 AI 会话根据返回的资料逐项判断施工先后与可并行工序，填写itemDecisions和依赖依据，再携带本次指纹和constructionReview调用generate_workforce_plan。必要信息不足时标记needs_information并向用户补问。",
-      inputSchema: { project: projectSchema, workItems: workItemsSchema },
+      inputSchema: { project: projectInput, workItems: workItemsSchema },
       annotations: { readOnlyHint: true, openWorldHint: false },
       ...privateUiMetadata(publicMode),
     },
     async (args) => {
       validatePublicInput(args, publicMode || cloudMode);
-      return toolResult(await buildProjectReviewContext(args, productivityStore));
+      return toolResult(await (trial ? preparePrivateReview : buildProjectReviewContext)(args, productivityStore));
     },
   );
 
@@ -291,9 +325,9 @@ export function createMcpServer(productivityStore, historyStore, {
       description:
         "先调用prepare_project_review，由当前 AI 会话结合本次全项目资料判断真实施工逻辑，并传入constructionReview；不额外调用模型API。顺序单班组白班足够时仅提供顺序施工；不足时先尝试单班组白班多工序搭接，仍不足再比较多班组白班多工序搭接，原单班组早晚班和多班组白班顺序方案继续供选择。两种搭接都仅允许parallelGroups已确认的组合，保留技术前置，不把缺少依赖当可并行。增组搭接按工序配置整数班组，每日1个8小时白班，人员分别计入，工作面与机械材料能否容纳反算班组须核实，不能冒称已审批。不恢复旧版均衡穿插或提前穿插。结果含班组人员、人日、实际搭接依据、柱状图与横道图；不可行方案说明原因。输入或工效变化后须重新判断；若界面提供requestId，必须原样传回，不复用旧请求。",
       inputSchema: {
-        project: projectSchema,
+        project: projectInput,
         workItems: workItemsSchema,
-        constructionReview: constructionReviewSchema,
+        constructionReview: reviewInput,
         ...(!publicMode ? { requestId: z.string().min(1).max(120).optional().describe("内嵌界面本次测算请求标识，若提供必须原样传回；不影响施工审查指纹") } : {}),
       },
       annotations: { readOnlyHint: publicMode || guestOnly, destructiveHint: false, openWorldHint: false },
@@ -321,7 +355,7 @@ export function createMcpServer(productivityStore, historyStore, {
         const result = (async () => {
           const existing = await historyStore.findByRequestId(requestId);
           if (existing) return savedRequestResult(existing, requestInputHash);
-          const plan = await generateWorkforcePlan(planningInput, productivityStore);
+          const plan = await planFor(planningInput, productivityStore);
           const { record } = await historyStore.addRequest(plan, { requestId, requestInputHash });
           return savedRequestResult(record, requestInputHash);
         })();
@@ -332,7 +366,7 @@ export function createMcpServer(productivityStore, historyStore, {
           if (pendingRequests.get(requestId)?.result === result) pendingRequests.delete(requestId);
         }
       }
-      const plan = await generateWorkforcePlan(planningInput, productivityStore);
+      const plan = await planFor(planningInput, productivityStore);
       const history = await historyStore.add(plan);
       return toolResult({ ...plan, history });
     },

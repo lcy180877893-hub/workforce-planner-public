@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { WORKFORCE_UI_URI as trialUri } from "../src/trial/chatgpt-ui.js";
 import { PGlite } from "@electric-sql/pglite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -24,13 +26,13 @@ const definitions = [
   { id: "synthetic-pour", name: "人工测试混凝土浇筑", division: "主体结构工程", subitem: "混凝土工程", category: "混凝土工", unit: "m³", output: 100, crew: { 混凝土工: 4 } },
 ].map((entry) => ({ ...entry, mode: "crew_day", status: "confirmed", workContent: entry.name }));
 
-async function token(subject = "auth0|alice", scope = "workforce:read workforce:write", audience = config.audience) {
-  return new SignJWT({ scope, name: `Synthetic ${subject}`, isAdmin: true, roles: ["admin"] })
+async function token(subject = "auth0|alice", scope = "workforce:read workforce:write", audience = config.audience, client = {}) {
+  return new SignJWT({ ...client, scope, name: `Synthetic ${subject}`, isAdmin: true, roles: ["admin"] })
     .setProtectedHeader({ alg: "RS256", kid: "synthetic-key" }).setIssuer(config.issuer)
     .setAudience(audience).setSubject(subject).setIssuedAt().setExpirationTime("5m").sign(keys.privateKey);
 }
 
-async function fixture(t, { sessionSubject = null } = {}) {
+async function fixture(t, { sessionSubject = null, trialBinding = null } = {}) {
   // Real PostgreSQL SQL with an exclusive single-backend pool lease. This does
   // not claim to simulate independent PostgreSQL backend lock scheduling.
   const database = await PGlite.create();
@@ -51,7 +53,7 @@ async function fixture(t, { sessionSubject = null } = {}) {
   for (const definition of definitions) await admin.upsert(definition);
   // Only an injected SDK double can establish fixture cookies. There is no
   // production switch, header or request field that bypasses OIDC verification.
-  const auth = createPublicAuth(config, { jwtKeySet: keySet, oidcFactory: (options) => (req, _res, next) => {
+  const auth = createPublicAuth({ ...config, trialBinding }, { jwtKeySet: keySet, oidcFactory: (options) => (req, _res, next) => {
     if (sessionSubject) {
       req[options.session.name] = { workforceCsrf: csrf };
       req.oidc = { isAuthenticated: () => true, idTokenClaims: { iss: config.issuer, sub: sessionSubject, name: "Synthetic cookie user" } };
@@ -89,6 +91,65 @@ function review(context) {
     dependencies: [{ beforeItemId: "steel-work", afterItemId: "pour-work", reason: "钢筋整项完成并验收后才浇筑" }],
     parallelGroups: [], assumptions: [], questions: [] };
 }
+
+test("trial binds verified subject AND OAuth client, protects resources and preserves history", async (t) => {
+  const id = principalFromClaims({ iss: config.issuer, sub: "auth0|alice" }, config).id;
+  const trialBinding = createHash("sha256").update(`account-trial-v1:${id}:embedded`).digest("hex");
+  const { origin, pool, call } = await fixture(t, { trialBinding, sessionSubject: "auth0|alice" });
+  async function connect(subject, claims, scope) {
+    const headers = { "X-User-ID": id, "X-Trial-Version": "0.21.0" };
+    if (subject) headers.Authorization = "Bearer " + await token(subject, scope, config.audience, claims);
+    const client = new Client({ name: "synthetic", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(new URL("/mcp", origin), { requestInit: { headers } }));
+    t.after(() => client.close());
+    return client;
+  }
+  const tool = (client, name, args = {}) => client.callTool({ name, arguments: args });
+  for (const [subject, claims] of [[null, {}], ["auth0|alice", {}], ["auth0|bob", { azp: "embedded" }],
+    ["auth0|alice", { azp: "colleagues" }], ["auth0|alice", { azp: "embedded", client_id: "conflicting" }]]) {
+    const other = await connect(subject, claims);
+    assert.equal((await tool(other, "get_current_profile")).structuredContent.trialVersion, undefined);
+    assert.ok(!(await other.listTools()).tools.some(t => t.name === "field_progress"));
+    assert.ok(!(await other.listResources()).resources.some(r => r.uri === trialUri));
+    await assert.rejects(other.readResource({ uri: trialUri }));
+    assert.ok((await tool(other, "open_workforce_planner", { page: "progress" })).isError);
+  }
+  const reader = await connect("auth0|alice", { client_id: "embedded" }, "workforce:read");
+  assert.equal((await tool(reader, "get_current_profile")).structuredContent.trialVersion, "0.21.0");
+  const blocked = await tool(reader, "field_progress", { action: "revise", historyId: crypto.randomUUID(), date: "2026-10-01" });
+  assert.ok(blocked.isError && blocked._meta["mcp/www_authenticate"]);
+  const owner = await connect("auth0|alice", { azp: "embedded" });
+  const run = async (name, args = {}) => {
+    const result = await tool(owner, name, args);
+    assert.ok(!result.isError, result.content[0]?.text);
+    assert.equal(result.structuredContent.account.id, id);
+    return result.structuredContent;
+  };
+  const { tools } = await owner.listTools();
+  assert.deepEqual(tools.find(t => t.name === "field_progress")._meta.ui.visibility, ["app"]);
+  assert.equal(tools.find(t => t.name === "open_workforce_planner")._meta.ui.resourceUri, trialUri);
+  assert.equal((await run("open_workforce_planner", { page: "progress" })).ui.page, "progress");
+  for (const uri of [trialUri, "ui://workforce/public-planner-v0.21.5.html"]) {
+    const html = (await owner.readResource({ uri })).contents[0].text;
+    assert.ok(html.includes("view_field_progress") && !html.includes(id));
+  }
+  const input = projectInput();
+  input.project.optimization = { maxPeople: 8, allowNight: false };
+  const prepared = await run("prepare_project_review", input);
+  assert.ok(prepared.recommendation);
+  assert.equal(prepared.project.optimization.maxPeople, 8);
+  const submission = { ...input, constructionReview: review(prepared), requestId: "synthetic-01" };
+  const plan = await run("generate_workforce_plan", submission);
+  assert.ok(plan.optimizationReview);
+  const historyId = plan.history.id;
+  await migrateDatabase(pool);
+  assert.equal((await run("generate_workforce_plan", submission)).history.id, historyId);
+  assert.equal((await run("list_workforce_history")).items.length, 1);
+  const daily = await run("view_field_progress", { action: "read", historyId, date: "2026-10-01" });
+  assert.ok(daily.revision);
+  assert.equal((await call("/src/trial/ui/app.js")).status, 404);
+  assert.equal((await call("/ready")).status, 200);
+});
 
 test("website serves public mode at every HTML entry; no private files or cache", async (t) => {
   const { call } = await fixture(t);

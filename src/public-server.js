@@ -9,6 +9,7 @@ import { createMcpServer, cloudReviewInputSchema, cloudPlanInputSchema, requestH
 import { buildProjectReviewContext } from "./project-review.js";
 import { generateWorkforcePlan } from "./planner.js";
 import { bundledProductivityStore, PostgresHistoryStore, PostgresPersonalProductivityStore } from "./cloud-stores.js";
+import { ProgressStore } from "./trial/progress-store.js";
 import { createPublicAuth, loadPublicConfig, requirePrincipal, protectedResourceMetadata, oauthChallenge } from "./public-auth.js";
 import { PUBLIC_VERSION } from "./chatgpt-ui.js";
 
@@ -56,7 +57,11 @@ export function createPublicApp({ config, pool, auth = createPublicAuth(config) 
   });
   app.get("/health", (_req, res) => res.json({ ok: true, service: "workforce-planner-public", version: PUBLIC_VERSION }));
   app.get("/ready", async (_req, res) => {
-    try { await pool.query("SELECT id FROM public_productivity LIMIT 1"); res.json({ ok: true }); }
+    try {
+      await pool.query("SELECT id FROM public_productivity LIMIT 1");
+      if (config.trialBinding) await pool.query("SELECT r.version,p.photo_id FROM trial_reports r JOIN trial_photos p USING(owner_id,history_id,day) LIMIT 0");
+      res.json({ ok: true });
+    }
     catch { res.status(503).json({ ok: false, error: "数据库尚未就绪" }); }
   });
   app.get(["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"], (_req, res) => res.json(protectedResourceMetadata(config)));
@@ -75,7 +80,8 @@ export function createPublicApp({ config, pool, auth = createPublicAuth(config) 
       const catalog = principal ? new PostgresPersonalProductivityStore(pool, principal.id)
         : bundledProductivityStore;
       const history = principal ? new PostgresHistoryStore(pool, principal.id) : null;
-      const server = createMcpServer(catalog, history, { cloudMode: true, principal, authConfig: config });
+      const progressStore = principal?.accountTrial ? new ProgressStore(pool, principal.id) : null;
+      const server = createMcpServer(catalog, history, { cloudMode: true, principal, authConfig: config, progressStore });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       res.on("close", () => { void transport.close().catch(() => {}); void server.close().catch(() => {}); });
       await server.connect(transport);

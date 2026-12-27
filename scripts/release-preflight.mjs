@@ -5,7 +5,27 @@ import { fileURLToPath } from "node:url";
 
 // Deliberately exact: adding a release file requires review here AND in .gitignore.
 // This is a publication safeguard, not a replacement for human secret/security review.
+const trialRuntime = [
+  "sql/002-trial-progress.sql",
+  "src/trial/chatgpt-ui.js", "src/trial/construction-sequence.js",
+  "src/trial/critical-path.js", "src/trial/flow-scheduler.js",
+  "src/trial/optimization-settings.js", "src/trial/planner.js",
+  "src/trial/progress-mcp.js", "src/trial/progress-store.js",
+  "src/trial/project-review.js", "src/trial/scheduler.js",
+  "src/trial/sequence-order.js", "src/trial/sequence-rules.js",
+  "src/trial/weekly-plan.js", "src/trial/ui/app.js",
+  "src/trial/ui/calendar.js", "src/trial/ui/chatgpt-bridge.js",
+  "src/trial/ui/chatgpt-ui.js", "src/trial/ui/chatgpt.css",
+  "src/trial/ui/flow-view.css", "src/trial/ui/flow-view.js",
+  "src/trial/ui/index.html", "src/trial/ui/plan-visualizations.js",
+  "src/trial/ui/progress.css", "src/trial/ui/progress.js",
+  "src/trial/ui/schedule-charts.js", "src/trial/ui/sequence-view.css",
+  "src/trial/ui/sequence-view.js", "src/trial/ui/styles.css",
+];
+
 export const RELEASE_FILES = Object.freeze([
+  ...trialRuntime,
+  "test/trial-core.test.js", "test/trial-progress.test.js", "test/trial-ui.test.js",
   ".gitignore", ".env.example", "README.md", "LICENSE", "DEPLOYMENT.md", "RELEASE-STATUS.md",
   "package.json", "pnpm-lock.yaml", "render.yaml", "release-manifest.json",
   "打开本机工效库.cmd", "src/local-catalog-web.js", "src/local-productivity-store.js",
@@ -29,6 +49,7 @@ export const RELEASE_FILES = Object.freeze([
 ]);
 
 const requiredFiles = [
+  ...trialRuntime,
   ".gitignore", ".env.example", "README.md", "LICENSE", "DEPLOYMENT.md", "package.json", "pnpm-lock.yaml",
   "render.yaml", "scripts/release-preflight.mjs", "sql/001-public.sql",
   "打开本机工效库.cmd", "src/guest-stdio.js", "src/local-catalog-web.js", "src/local-productivity-store.js",
@@ -97,7 +118,16 @@ function scanText(name, text) {
   }
 }
 
-function importsOf(text) {
+// These exact two lines are inert matchers used by the trial UI packager.
+// Both corresponding files are independently audited from trialRuntime below.
+const bundleMatchers = new Set([
+  `  const sequenceImport = 'import { sequenceMarkup } from "./sequence-view.js";';`,
+  String.raw`  const flowImport = /^import \{[^\n]+\} from "\.\/flow-view\.js";/m;`,
+]);
+function importsOf(text, name) {
+  if (name === "src/trial/chatgpt-ui.js") {
+    text = text.split(/\r?\n/u).filter(line => !bundleMatchers.has(line)).join("\n");
+  }
   const imports = [];
   const pattern = /(?:\b(?:import|export)\s+(?:[^;"']*?\s+from\s*)?["']([^"']+)["'])/gu;
   for (const match of text.matchAll(pattern)) imports.push(match[1]);
@@ -161,7 +191,7 @@ export async function inspectRelease(directory) {
     const source = contents.get(name)?.text;
     if (source === undefined) throw issue(`公开运行时导入文件缺失或未审核：${name}`);
     if (modelSignals.test(source)) throw issue(`${name} 含模型 API、.env 加载或私有文件存储回退`);
-    for (const specifier of importsOf(source)) {
+    for (const specifier of importsOf(source, name)) {
       if (specifier.startsWith(".")) {
         const target = path.posix.normalize(path.posix.join(path.posix.dirname(name), specifier));
         if (target.startsWith("../") || !allowed.has(target)) throw issue(`${name} 导入越界或未审核文件`);
@@ -175,6 +205,10 @@ export async function inspectRelease(directory) {
     }
   }
   for (const name of ["src/public-server.js", "src/migrate-public.js", "public/app.js", "public/public-mode.js", "public/chatgpt-ui.js", "public/chatgpt-bridge.js"]) auditRuntime(name);
+  // The embedded bundle reads these scripts as text, so import traversal alone misses them.
+  if (visited.has("src/trial/chatgpt-ui.js")) {
+    for (const name of trialRuntime) if (name.endsWith(".js")) auditRuntime(name);
+  }
   if (visited.has("src/guest-stdio.js") || [...localBuiltins.keys()].some((name) => visited.has(name))) throw issue("云端和公共网页入口不能导入本机工效库或启动器");
   for (const name of ["src/guest-stdio.js", "src/local-catalog-web.js"]) auditRuntime(name);
   const files = [...contents].sort(([a], [b]) => a.localeCompare(b, "en")).map(([name, { bytes }]) => ({

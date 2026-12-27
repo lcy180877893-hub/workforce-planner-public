@@ -17,6 +17,7 @@ export const CLOUD_WORKFORCE_UI_LEGACY_URIS = Object.freeze([
   "ui://workforce/public-planner-v0.21.2.html",
   "ui://workforce/public-planner-v0.21.3.html",
   "ui://workforce/public-planner-v0.21.4.html",
+  "ui://workforce/public-planner-v0.21.5.html",
 ]);
 export const LOCAL_WORKFORCE_UI_URI = `ui://workforce/local-planner-v${PUBLIC_VERSION}.html`;
 export const WORKFORCE_UI_MIME = "text/html;profile=mcp-app";

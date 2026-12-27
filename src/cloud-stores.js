@@ -457,7 +457,11 @@ export class PostgresPersonalProductivityStore {
 // Run explicitly during a controlled release, never per user request.
 export async function migrateDatabase(pool) {
   const migration = await readFile(new URL("../sql/001-public.sql", import.meta.url), "utf8");
-  await transaction(pool, (client) => client.query(migration), 710083479);
+  const progress = await readFile(new URL("../sql/002-trial-progress.sql", import.meta.url), "utf8");
+  await transaction(pool, async (client) => {
+    await client.query(migration);
+    await client.query(progress);
+  }, 710083479);
 }
 
 // Insert-only, bundled default catalog. Deleted rows remain tombstones, and

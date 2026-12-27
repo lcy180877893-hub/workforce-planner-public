@@ -73,6 +73,10 @@ export function loadPublicConfig(env = process.env) {
     resourceUrl: `${origin}/mcp`,
     metadataUrl: `${origin}/.well-known/oauth-protected-resource`,
     isProduction: env.NODE_ENV === "production",
+    // Pinned pseudonymous allowlist, not a credential. No request can
+    // supply this binding. Only a verified access token can match it.
+    trialBinding: env.WORKFORCE_TRIAL_DISABLED === "1" ? null :
+      "01d51a5cce990677331295a9bbbcc84fb1d0da9b0d7a4136d84a937f4058566d",
   });
 }
 
@@ -228,7 +232,18 @@ export function createPublicAuth(config, opts = {}) {
             requiredClaims: ["iss", "aud", "sub", "exp", "iat"],
             clockTolerance: 5,
           });
-          return principalFromClaims(payload, config);
+          const actor = principalFromClaims(payload, config);
+          // Bind to BOTH the verified issuer/subject and this particular
+          // OAuth application. Never activate on cookies or identity hints.
+          const client = payload.azp ?? payload.client_id;
+          if (config.trialBinding && typeof client === "string" && client.length &&
+              (payload.azp === undefined || payload.azp === client) &&
+              (payload.client_id === undefined || payload.client_id === client) &&
+              actor.scopes.includes("workforce:read") &&
+              createHash("sha256").update(`account-trial-v1:${actor.id}:${client}`).digest("hex") === config.trialBinding) {
+            return Object.freeze({ ...actor, accountTrial: true });
+          }
+          return actor;
         } catch {
           throw new PublicAuthError("invalid_token");
         }
